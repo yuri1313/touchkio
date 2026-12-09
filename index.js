@@ -145,16 +145,6 @@ const initArgs = async () => {
   let argsFileHashPath = path.join(APP.cache, "Arguments.hash");
   let argsFileHashExists = fs.existsSync(argsFileHashPath);
 
-  // Show version and release info
-  if ("help" in args || "version" in args) {
-    let build = "";
-    if (APP.build.id) {
-      build = ` (${APP.build.id}), built on ${APP.build.date} (${APP.build.platform}-${APP.build.arch}-${APP.build.maker})`;
-    }
-    console.info(`${APP.name}-v${APP.version}${build}\n${APP.homepage}`);
-    return app.exit(0);
-  }
-
   // Setup arguments from file path
   if ((!argsProvided && !argsFileExists) || "setup" in args) {
     const defaults = { ip: (await discover(3000)) || "192.168.1.42" };
@@ -547,6 +537,25 @@ const sleep = (ms) => {
 };
 
 /**
+ * Prints version and release info.
+ * Runs before the display check and the single instance lock,
+ * so it also works over SSH and while the kiosk is running.
+ *
+ * @returns {void}
+ */
+const printVersion = () => {
+  const packageJson = JSON.parse(fs.readFileSync(path.join(app.getAppPath(), "package.json"), "utf8"));
+  const buildJsonPath = path.join(app.getAppPath(), "build.json");
+  const buildJson = fs.existsSync(buildJsonPath) ? JSON.parse(fs.readFileSync(buildJsonPath, "utf8")) : {};
+  let build = "";
+  if (buildJson.id) {
+    build = ` (${buildJson.id}), built on ${buildJson.date} (${buildJson.platform}-${buildJson.arch}-${buildJson.maker})`;
+  }
+  const homepage = `https://github.com/${packageJson.author}/${packageJson.name}`;
+  process.stdout.write(`${app.getName()}-v${app.getVersion()}${build}\n${homepage}\n`);
+};
+
+/**
  * This method runs immediately when the process starts,
  * allowing to check necessary environment variables and
  * append internal command line switches.
@@ -555,6 +564,13 @@ const sleep = (ms) => {
  */
 (() => {
   console.debug = () => {};
+
+  // Show version and release info
+  const args = parseArgs(process);
+  if ("help" in args || "version" in args) {
+    printVersion();
+    process.exit(0);
+  }
 
   // Check display environment variable
   if (!process.env.DISPLAY) {
