@@ -2,9 +2,9 @@
     "name": "touchkio",
     "title": "TouchKio",
     "description": "Home Assistant Touch Kiosk",
-    "homepage": "https://github.com/leukipp/touchkio",
-    "author": "leukipp",
-    "version": "1.6.0",
+    "homepage": "https://github.com/yuri1313/touchkio",
+    "author": "yuri1313",
+    "version": "1.6.1",
     "license": "MIT",
     "main": "index.js",
     "scripts": {
