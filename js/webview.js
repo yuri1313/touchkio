@@ -15,6 +15,10 @@ const {
   WebContentsView,
 } = require("electron");
 
+// Freeze diagnostics (render/network/input watchdogs, stall recovery, extra logging, TOUCHKIO_* env vars)
+// only run when started from source, never in a packaged (release) build
+const DIAGNOSTICS = !app.isPackaged;
+
 global.WEBVIEW = global.WEBVIEW || {
   initialized: false,
   tracker: {
@@ -76,8 +80,8 @@ const init = async () => {
     return app.quit();
   }
 
-  // Clear cache or full session (debug: TOUCHKIO_KEEP_CACHE=1 keeps cache and service workers)
-  if (!process.env.TOUCHKIO_KEEP_CACHE || ARGS.app_reset.includes("session")) {
+  // Clear cache or full session (diagnostics: TOUCHKIO_KEEP_CACHE=1 keeps cache and service workers)
+  if (!(DIAGNOSTICS && process.env.TOUCHKIO_KEEP_CACHE) || ARGS.app_reset.includes("session")) {
     await clearData({ cache: true, session: ARGS.app_reset.includes("session") });
   }
 
@@ -341,14 +345,16 @@ const applyView = (idle) => {
   const off = WEBVIEW.tracker.display.off > WEBVIEW.tracker.display.on;
   if (!off || ARGS.app_disable.includes("web_idle")) {
     if (WEBVIEW.tracker.view.timer) {
-      console.verbose("Clear View Idle Timer");
+      if (DIAGNOSTICS) {
+        console.verbose("Clear View Idle Timer");
+      }
       clearTimeout(WEBVIEW.tracker.view.timer);
       WEBVIEW.tracker.view.timer = null;
     }
     WEBVIEW.tracker.view.idle = idle = false;
   }
   const shown = idle ? 0 : WEBVIEW.viewActive;
-  if (shown !== WEBVIEW.tracker.view.shown) {
+  if (DIAGNOSTICS && shown !== WEBVIEW.tracker.view.shown) {
     console.verbose(`Apply View: ${shown === 0 ? "idle page" : `view ${shown}`} (display ${off ? "off" : "on"})`);
     WEBVIEW.tracker.view.shown = shown;
   }
@@ -362,7 +368,7 @@ const applyView = (idle) => {
  * @param {number} [delay] - Idle set delay in milliseconds.
  * @returns {void}
  */
-const idleView = (idle, delay = (parseInt(process.env.TOUCHKIO_IDLE_DELAY, 10) || 600) * 1000) => {
+const idleView = (idle, delay = ((DIAGNOSTICS && parseInt(process.env.TOUCHKIO_IDLE_DELAY, 10)) || 600) * 1000) => {
   if (ARGS.app_disable.includes("web_idle")) {
     return;
   }
@@ -374,7 +380,9 @@ const idleView = (idle, delay = (parseInt(process.env.TOUCHKIO_IDLE_DELAY, 10) |
     return;
   }
   if (!WEBVIEW.tracker.view.timer) {
-    console.verbose(`Set View Idle Timer: ${Math.round(delay / 1000)}s`);
+    if (DIAGNOSTICS) {
+      console.verbose(`Set View Idle Timer: ${Math.round(delay / 1000)}s`);
+    }
     WEBVIEW.tracker.view.timer = setTimeout(() => {
       if (!WEBVIEW.tracker.view.idle) {
         console.verbose("Set View Idle:", true);
@@ -1280,8 +1288,10 @@ const viewEvents = async () => {
     }
 
     // Log renderer responsiveness
-    view.webContents.on("unresponsive", () => console.warn(`Render Process Unresponsive: view ${i}`));
-    view.webContents.on("responsive", () => console.info(`Render Process Responsive: view ${i}`));
+    if (DIAGNOSTICS) {
+      view.webContents.on("unresponsive", () => console.warn(`Render Process Unresponsive: view ${i}`));
+      view.webContents.on("responsive", () => console.info(`Render Process Responsive: view ${i}`));
+    }
 
     // Redirect webview hyperlinks
     view.webContents.setWindowOpenHandler(({ url }) => {
@@ -1307,7 +1317,7 @@ const viewEvents = async () => {
       );
 
       // Track the last pointer event the page received, to tell lost input from a blocked page
-      if (i > 0) {
+      if (DIAGNOSTICS && i > 0) {
         view.webContents
           .executeJavaScript(
             `window.__tkPointer || addEventListener("pointerdown", () => (window.__tkPointer = Date.now()), true)`,
@@ -1316,7 +1326,7 @@ const viewEvents = async () => {
       }
 
       // Debug only: a ticker repainted by the page every 500ms, so frozen output is visible on any page
-      if (i > 0 && process.env.TOUCHKIO_DEBUG_TICKER) {
+      if (DIAGNOSTICS && i > 0 && process.env.TOUCHKIO_DEBUG_TICKER) {
         view.webContents
           .executeJavaScript(
             `(() => {
@@ -1362,14 +1372,18 @@ const viewEvents = async () => {
     // Webview url changed
     view.webContents.on("did-navigate", (e, url) => {
       console.debug(`webview.js: viewEvents(${i},did-navigate)`);
-      console.verbose(`Navigate: view ${i} ${url.startsWith("data:") ? "data:(internal page)" : url}`);
+      if (DIAGNOSTICS) {
+        console.verbose(`Navigate: view ${i} ${url.startsWith("data:") ? "data:(internal page)" : url}`);
+      }
       view.webContents.ready = false;
       updateView();
     });
     view.webContents.on("did-navigate-in-page", (e, url, mainframe) => {
       if (mainframe) {
         console.debug(`webview.js: viewEvents(${i},did-navigate-in-page)`);
-        console.verbose(`Navigate: view ${i} ${url} (in-page)`);
+        if (DIAGNOSTICS) {
+          console.verbose(`Navigate: view ${i} ${url} (in-page)`);
+        }
         updateView();
       }
     });
@@ -1418,11 +1432,17 @@ const viewEvents = async () => {
                 hardware.setDisplayStatus("ON");
                 WEBVIEW.tracker.display.on = now;
                 idleView(false);
-                scheduleWakeChecks();
-              } else {
+                if (DIAGNOSTICS) {
+                  scheduleWakeChecks();
+                }
+              } else if (DIAGNOSTICS) {
                 checkInput(view, i, now, mouse);
               }
-              if (!off && (WEBVIEW.tracker.watchdog.stalled || now - WEBVIEW.tracker.watchdog.checked > 5000)) {
+              if (
+                DIAGNOSTICS &&
+                !off &&
+                (WEBVIEW.tracker.watchdog.stalled || now - WEBVIEW.tracker.watchdog.checked > 5000)
+              ) {
                 // Probe rendering on touch, so a frozen screen is caught right when it's noticed
                 if (WEBVIEW.tracker.watchdog.stalled) {
                   console.verbose(`Touch During Stall: view ${i}`);
@@ -1461,14 +1481,14 @@ const appEvents = async () => {
       WEBVIEW.tracker.display[status.toLowerCase()] = new Date();
     }
     const isOff = WEBVIEW.tracker.display.off > WEBVIEW.tracker.display.on;
-    if (wasOff !== isOff) {
+    if (DIAGNOSTICS && wasOff !== isOff) {
       console.verbose(
         `Display Event: ${status} (tracker ${wasOff ? "off" : "on"} -> ${isOff ? "off" : "on"},`,
         `view idle: ${!!WEBVIEW.tracker.view.idle}, idle timer: ${!!WEBVIEW.tracker.view.timer})`,
       );
     }
     idleView(status === "OFF");
-    if (wasOff && !isOff) {
+    if (DIAGNOSTICS && wasOff && !isOff) {
       scheduleWakeChecks();
     }
   });
@@ -1521,25 +1541,27 @@ const appEvents = async () => {
     console.error(`${details.type} Process ${details.reason} (code ${details.exitCode}): ${name}`);
   });
 
-  // Log gpu status (once the gpu process reported, earlier values are placeholders)
-  app.once("gpu-info-update", () => {
-    const status = app.getGPUFeatureStatus();
-    console.info("GPU Feature Status:", JSON.stringify(status));
-    app.getGPUInfo("complete").then(
-      (info) => console.info("GPU Info:", info.auxAttributes?.glRenderer, info.auxAttributes?.glVersion),
-      (error) => console.warn("GPU Info:", error.message),
-    );
-  });
+  if (DIAGNOSTICS) {
+    // Log gpu status (once the gpu process reported, earlier values are placeholders)
+    app.once("gpu-info-update", () => {
+      const status = app.getGPUFeatureStatus();
+      console.info("GPU Feature Status:", JSON.stringify(status));
+      app.getGPUInfo("complete").then(
+        (info) => console.info("GPU Info:", info.auxAttributes?.glRenderer, info.auxAttributes?.glVersion),
+        (error) => console.warn("GPU Info:", error.message),
+      );
+    });
 
-  // Check rendering of active view and stuck requests (every full 10s)
-  trackNetwork();
-  interval(() => {
-    if (APP.exiting) {
-      return;
-    }
-    checkView("interval");
-    logPendingNetwork();
-  }, 10 * 1000);
+    // Check rendering of active view and stuck requests (every full 10s)
+    trackNetwork();
+    interval(() => {
+      if (APP.exiting) {
+        return;
+      }
+      checkView("interval");
+      logPendingNetwork();
+    }, 10 * 1000);
+  }
 
   // Update latest screenshot (every full 1min)
   interval(() => {
@@ -1981,12 +2003,17 @@ const captureView = async (wait) => {
   try {
     await new Promise((r) => setTimeout(r, wait));
     const view = WEBVIEW.views[WEBVIEW.viewActive];
-    const started = Date.now();
-    const pending = setTimeout(() => console.warn("Screenshot Pending: capturePage() not resolved after 15s"), 15000);
-    const image = await view.webContents.capturePage().finally(() => clearTimeout(pending));
-    const elapsed = Date.now() - started;
-    if (elapsed > 3000) {
-      console.warn(`Screenshot Slow: capturePage() took ${elapsed}ms`);
+    let image;
+    if (DIAGNOSTICS) {
+      const started = Date.now();
+      const pending = setTimeout(() => console.warn("Screenshot Pending: capturePage() not resolved after 15s"), 15000);
+      image = await view.webContents.capturePage().finally(() => clearTimeout(pending));
+      const elapsed = Date.now() - started;
+      if (elapsed > 3000) {
+        console.warn(`Screenshot Slow: capturePage() took ${elapsed}ms`);
+      }
+    } else {
+      image = await view.webContents.capturePage();
     }
     if (image.isEmpty()) {
       return;
