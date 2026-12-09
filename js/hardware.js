@@ -219,10 +219,12 @@ const update = async () => {
       displayStatusChanged |= connectionChanged;
     }
 
-    // Emit display event if changed
+    // Emit display event if changed (query the status once, so log and listeners agree)
     if (displayStatusChanged) {
-      EVENTS.emit("updateDisplay");
-      console.info("Update Display Status:", getDisplayStatus());
+      const status = getDisplayStatus();
+      const { power, connection } = HARDWARE.display.status.value;
+      console.info("Update Display Status:", status, `(sysfs: ${power}, ${connection})`);
+      EVENTS.emit("updateDisplay", status);
     }
   }
 
@@ -665,13 +667,25 @@ const getDisplayStatusCommand = () => {
 };
 
 /**
- * Gets the current display power status using the available command.
+ * Gets the current display power status from sysfs drm, or else using the available command.
  *
  * @returns {string|null} The display status as 'ON'/'OFF' or null if an error occurs.
  */
 const getDisplayStatus = () => {
   if (!HARDWARE.support.displayStatus) {
     return null;
+  }
+
+  // Prefer the kernel drm power state, it changes together with the output, while tools like wlopm ask the
+  // compositor and can still report the old state right after a wake (ddcutil: monitor sleeps, drm link stays on)
+  if (HARDWARE.display.status.path && HARDWARE.display.status.command !== "ddcutil") {
+    const power = readFile(path.join(HARDWARE.display.status.path, "dpms"));
+    if (/^on$/i.test(power || "")) {
+      return "ON";
+    }
+    if (/^(off|standby|suspend)$/i.test(power || "")) {
+      return "OFF";
+    }
   }
   switch (HARDWARE.display.status.command) {
     case "ddcutil":
@@ -685,8 +699,16 @@ const getDisplayStatus = () => {
     case "wlopm":
       const wlopm = execSyncCommand("wlopm", []);
       if (wlopm !== null) {
-        const output = wlopm.split("\n")[0].split(" ");
-        return output.pop().toUpperCase();
+        // Prefer the output matching the sysfs connector (e.g. card1-DSI-1 -> DSI-1) over the first line
+        const outputs = wlopm
+          .split("\n")
+          .map((line) => line.trim().split(/\s+/))
+          .filter((parts) => parts.length >= 2);
+        const connector = (path.basename(HARDWARE.display.status.path || "") || "").replace(/^card\d+-/, "");
+        const output = outputs.find(([name]) => name === connector) || outputs[0];
+        if (output) {
+          return output.pop().toUpperCase();
+        }
       }
       break;
     case "kscreen-doctor":

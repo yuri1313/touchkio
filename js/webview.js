@@ -32,6 +32,13 @@ global.WEBVIEW = global.WEBVIEW || {
     view: {
       idle: null,
       timer: null,
+      shown: null,
+    },
+    watchdog: {
+      running: false,
+      stalled: false,
+      checked: 0,
+      timers: [],
     },
     header: {
       enabled: null,
@@ -69,8 +76,10 @@ const init = async () => {
     return app.quit();
   }
 
-  // Clear cache or full session
-  await clearData({ cache: true, session: ARGS.app_reset.includes("session") });
+  // Clear cache or full session (debug: TOUCHKIO_KEEP_CACHE=1 keeps cache and service workers)
+  if (!process.env.TOUCHKIO_KEEP_CACHE || ARGS.app_reset.includes("session")) {
+    await clearData({ cache: true, session: ARGS.app_reset.includes("session") });
+  }
 
   // Parse arguments
   const debug = "app_debug" in ARGS;
@@ -332,12 +341,18 @@ const applyView = (idle) => {
   const off = WEBVIEW.tracker.display.off > WEBVIEW.tracker.display.on;
   if (!off || ARGS.app_disable.includes("web_idle")) {
     if (WEBVIEW.tracker.view.timer) {
+      console.verbose("Clear View Idle Timer");
       clearTimeout(WEBVIEW.tracker.view.timer);
       WEBVIEW.tracker.view.timer = null;
     }
     WEBVIEW.tracker.view.idle = idle = false;
   }
-  WEBVIEW.views.forEach((view, i) => view.setVisible(idle ? i === 0 : i === WEBVIEW.viewActive));
+  const shown = idle ? 0 : WEBVIEW.viewActive;
+  if (shown !== WEBVIEW.tracker.view.shown) {
+    console.verbose(`Apply View: ${shown === 0 ? "idle page" : `view ${shown}`} (display ${off ? "off" : "on"})`);
+    WEBVIEW.tracker.view.shown = shown;
+  }
+  WEBVIEW.views.forEach((view, i) => view.setVisible(i === shown));
 };
 
 /**
@@ -347,7 +362,7 @@ const applyView = (idle) => {
  * @param {number} [delay] - Idle set delay in milliseconds.
  * @returns {void}
  */
-const idleView = (idle, delay = 600 * 1000) => {
+const idleView = (idle, delay = (parseInt(process.env.TOUCHKIO_IDLE_DELAY, 10) || 600) * 1000) => {
   if (ARGS.app_disable.includes("web_idle")) {
     return;
   }
@@ -359,6 +374,7 @@ const idleView = (idle, delay = 600 * 1000) => {
     return;
   }
   if (!WEBVIEW.tracker.view.timer) {
+    console.verbose(`Set View Idle Timer: ${Math.round(delay / 1000)}s`);
     WEBVIEW.tracker.view.timer = setTimeout(() => {
       if (!WEBVIEW.tracker.view.idle) {
         console.verbose("Set View Idle:", true);
@@ -1263,6 +1279,10 @@ const viewEvents = async () => {
       });
     }
 
+    // Log renderer responsiveness
+    view.webContents.on("unresponsive", () => console.warn(`Render Process Unresponsive: view ${i}`));
+    view.webContents.on("responsive", () => console.info(`Render Process Responsive: view ${i}`));
+
     // Redirect webview hyperlinks
     view.webContents.setWindowOpenHandler(({ url }) => {
       view.webContents.loadURL(url);
@@ -1285,6 +1305,31 @@ const viewEvents = async () => {
       await view.webContents.insertCSS(
         "html, body { scrollbar-width: none !important; } ::-webkit-scrollbar { display: none !important; }",
       );
+
+      // Track the last pointer event the page received, to tell lost input from a blocked page
+      if (i > 0) {
+        view.webContents
+          .executeJavaScript(
+            `window.__tkPointer || addEventListener("pointerdown", () => (window.__tkPointer = Date.now()), true)`,
+          )
+          .catch(() => {});
+      }
+
+      // Debug only: a ticker repainted by the page every 500ms, so frozen output is visible on any page
+      if (i > 0 && process.env.TOUCHKIO_DEBUG_TICKER) {
+        view.webContents
+          .executeJavaScript(
+            `(() => {
+              if (window.__tkTicker) return;
+              const el = document.createElement("div");
+              el.style.cssText = "position:fixed;right:4px;bottom:4px;z-index:2147483647;pointer-events:none;" +
+                "font:12px monospace;color:#0f0;background:#000a;padding:1px 4px";
+              document.documentElement.appendChild(el);
+              window.__tkTicker = setInterval(() => (el.textContent = new Date().toISOString().slice(11, 22)), 500);
+            })()`,
+          )
+          .catch(() => {});
+      }
     });
 
     // Webview fully loaded
@@ -1315,14 +1360,16 @@ const viewEvents = async () => {
     });
 
     // Webview url changed
-    view.webContents.on("did-navigate", () => {
+    view.webContents.on("did-navigate", (e, url) => {
       console.debug(`webview.js: viewEvents(${i},did-navigate)`);
+      console.verbose(`Navigate: view ${i} ${url.startsWith("data:") ? "data:(internal page)" : url}`);
       view.webContents.ready = false;
       updateView();
     });
     view.webContents.on("did-navigate-in-page", (e, url, mainframe) => {
       if (mainframe) {
         console.debug(`webview.js: viewEvents(${i},did-navigate-in-page)`);
+        console.verbose(`Navigate: view ${i} ${url} (in-page)`);
         updateView();
       }
     });
@@ -1371,6 +1418,16 @@ const viewEvents = async () => {
                 hardware.setDisplayStatus("ON");
                 WEBVIEW.tracker.display.on = now;
                 idleView(false);
+                scheduleWakeChecks();
+              } else {
+                checkInput(view, i, now, mouse);
+              }
+              if (!off && (WEBVIEW.tracker.watchdog.stalled || now - WEBVIEW.tracker.watchdog.checked > 5000)) {
+                // Probe rendering on touch, so a frozen screen is caught right when it's noticed
+                if (WEBVIEW.tracker.watchdog.stalled) {
+                  console.verbose(`Touch During Stall: view ${i}`);
+                }
+                checkView("touch");
               }
               break;
             case "back":
@@ -1397,12 +1454,23 @@ const appEvents = async () => {
   // Handle global events
   EVENTS.on("reloadView", reloadView);
   EVENTS.on("updateView", updateView);
-  EVENTS.on("updateDisplay", () => {
-    const status = hardware.getDisplayStatus();
+  EVENTS.on("updateDisplay", (reported) => {
+    const status = reported || hardware.getDisplayStatus();
+    const wasOff = WEBVIEW.tracker.display.off > WEBVIEW.tracker.display.on;
     if (status) {
       WEBVIEW.tracker.display[status.toLowerCase()] = new Date();
     }
+    const isOff = WEBVIEW.tracker.display.off > WEBVIEW.tracker.display.on;
+    if (wasOff !== isOff) {
+      console.verbose(
+        `Display Event: ${status} (tracker ${wasOff ? "off" : "on"} -> ${isOff ? "off" : "on"},`,
+        `view idle: ${!!WEBVIEW.tracker.view.idle}, idle timer: ${!!WEBVIEW.tracker.view.timer})`,
+      );
+    }
     idleView(status === "OFF");
+    if (wasOff && !isOff) {
+      scheduleWakeChecks();
+    }
   });
   EVENTS.on("updateStatus", () => {
     const status = WEBVIEW.tracker.window.status;
@@ -1452,6 +1520,26 @@ const appEvents = async () => {
     const name = details.name || details.serviceName || "Unknown";
     console.error(`${details.type} Process ${details.reason} (code ${details.exitCode}): ${name}`);
   });
+
+  // Log gpu status (once the gpu process reported, earlier values are placeholders)
+  app.once("gpu-info-update", () => {
+    const status = app.getGPUFeatureStatus();
+    console.info("GPU Feature Status:", JSON.stringify(status));
+    app.getGPUInfo("complete").then(
+      (info) => console.info("GPU Info:", info.auxAttributes?.glRenderer, info.auxAttributes?.glVersion),
+      (error) => console.warn("GPU Info:", error.message),
+    );
+  });
+
+  // Check rendering of active view and stuck requests (every full 10s)
+  trackNetwork();
+  interval(() => {
+    if (APP.exiting) {
+      return;
+    }
+    checkView("interval");
+    logPendingNetwork();
+  }, 10 * 1000);
 
   // Update latest screenshot (every full 1min)
   interval(() => {
@@ -1580,6 +1668,302 @@ const cookieStore = async (key, value, view = WEBVIEW.views[WEBVIEW.viewActive])
 };
 
 /**
+ * Probes if a webview still produces frames, by waiting for two animation frames in the page.
+ *
+ * Resolves `frame: false` if no frame arrived within the timeout (compositor/gpu stall or hidden page),
+ * and additionally `hung: true` if the page did not answer at all (renderer main thread blocked).
+ *
+ * @param {WebContentsView} view - The view to probe.
+ * @param {number} [timeout] - Maximum time to wait for a frame in milliseconds.
+ * @returns {Promise<Object>} The probe result.
+ */
+const probeView = async (view, timeout = 3000) => {
+  const script = `new Promise((resolve) => {
+    const start = performance.now();
+    const state = () => ({ ms: Math.round(performance.now() - start), visibility: document.visibilityState });
+    const timer = setTimeout(() => resolve({ frame: false, ...state() }), ${timeout});
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+      clearTimeout(timer);
+      resolve({ frame: true, ...state() });
+    }));
+  })`;
+  let timer = null;
+  const hung = new Promise((resolve) => {
+    timer = setTimeout(() => resolve({ frame: false, hung: true }), timeout + 2000);
+  });
+  try {
+    return await Promise.race([view.webContents.executeJavaScript(script), hung]);
+  } catch (error) {
+    return { frame: false, error: error.message };
+  } finally {
+    clearTimeout(timer);
+  }
+};
+
+/**
+ * Checks if the active view is expected to render (display on, not idle, visible).
+ *
+ * @returns {boolean} True if the active view should be producing frames.
+ */
+const viewExpectedLive = () => {
+  if (APP.exiting || !WEBVIEW.initialized || !WEBVIEW.viewActive) {
+    return false;
+  }
+  const off = WEBVIEW.tracker.display.off > WEBVIEW.tracker.display.on;
+  const view = WEBVIEW.views[WEBVIEW.viewActive];
+  return (
+    !off &&
+    !WEBVIEW.tracker.view.idle &&
+    !["Minimized"].includes(WEBVIEW.tracker.window.status) &&
+    !!view &&
+    !view.webContents.isDestroyed() &&
+    view.getVisible()
+  );
+};
+
+/**
+ * Collects state that helps to classify a rendering stall.
+ *
+ * @param {WebContentsView} view - The stalled view.
+ * @returns {Object} Diagnostic values.
+ */
+const stallDiagnostics = (view) => {
+  const wc = view.webContents;
+  const pid = wc.getOSProcessId();
+  const metrics = app.getAppMetrics();
+  const cpu = (m) => (m ? Math.round(m.cpu.percentCPUUsage * 10) / 10 : null);
+  const onSince = WEBVIEW.tracker.display.on ? Math.round((Date.now() - WEBVIEW.tracker.display.on) / 1000) : null;
+  return {
+    url: wc.getURL(),
+    loading: wc.isLoading(),
+    crashed: wc.isCrashed(),
+    bounds: view.getBounds(),
+    window: WEBVIEW.tracker.window.status,
+    displayOnSince: onSince,
+    sysfs: global.HARDWARE?.display?.status?.value,
+    screenshotCapturing: WEBVIEW.tracker.screenshot.capturing,
+    cpu: { renderer: cpu(metrics.find((m) => m.pid === pid)), gpu: cpu(metrics.find((m) => m.type === "GPU")) },
+  };
+};
+
+/**
+ * Tries to bring a stalled view back, from least to most invasive, and logs which step worked.
+ *
+ * @param {WebContentsView} view - The stalled view.
+ * @returns {Promise<void>}
+ */
+const recoverView = async (view) => {
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const steps = [
+    ["invalidate", async () => view.webContents.invalidate()],
+    [
+      "visibility",
+      async () => {
+        view.setVisible(false);
+        await sleep(100);
+        view.setVisible(true);
+      },
+    ],
+    [
+      "bounds",
+      async () => {
+        const bounds = view.getBounds();
+        view.setBounds({ ...bounds, height: Math.max(1, bounds.height - 1) });
+        await sleep(100);
+        view.setBounds(bounds);
+      },
+    ],
+  ];
+  for (const [name, step] of steps) {
+    if (!viewExpectedLive() || WEBVIEW.views[WEBVIEW.viewActive] !== view) {
+      return;
+    }
+    await step();
+    const result = await probeView(view, 2000);
+    if (result.frame) {
+      console.warn(`View Watchdog: recovered via '${name}' (frame in ${result.ms}ms)`);
+      WEBVIEW.tracker.watchdog.stalled = false;
+      return;
+    }
+    console.warn(`View Watchdog: '${name}' did not help`, JSON.stringify(result));
+  }
+  console.error("View Watchdog: reloading stalled view");
+  WEBVIEW.tracker.watchdog.stalled = false;
+  view.webContents.reload();
+};
+
+/**
+ * Checks if the active view is still rendering, logs stalls and optionally recovers.
+ *
+ * @param {string} reason - What triggered the check (interval, wake, touch).
+ * @returns {Promise<void>}
+ */
+const checkView = async (reason) => {
+  if (WEBVIEW.tracker.watchdog.running || !viewExpectedLive()) {
+    return;
+  }
+  WEBVIEW.tracker.watchdog.running = true;
+  WEBVIEW.tracker.watchdog.checked = Date.now();
+  try {
+    const view = WEBVIEW.views[WEBVIEW.viewActive];
+    const result = await probeView(view);
+
+    // Ignore results if the expected state changed while probing
+    if (!viewExpectedLive() || WEBVIEW.views[WEBVIEW.viewActive] !== view) {
+      return;
+    }
+    if (result.frame) {
+      if (WEBVIEW.tracker.watchdog.stalled || reason !== "interval") {
+        console.verbose(`View Watchdog [${reason}]: frame in ${result.ms}ms (${result.visibility})`);
+      }
+      WEBVIEW.tracker.watchdog.stalled = false;
+      return;
+    }
+
+    // Probe an overlay view in the same window to tell a page stall from a window/compositor stall
+    const overlay = await probeView(WEBVIEW.widget, 2000);
+    WEBVIEW.tracker.watchdog.stalled = true;
+    console.warn(
+      `View Watchdog [${reason}]: no frame from view ${WEBVIEW.viewActive}`,
+      JSON.stringify({ result, overlay, ...stallDiagnostics(view), network: networkSummary() }),
+    );
+    if (!ARGS.app_disable.includes("web_recover")) {
+      await recoverView(view);
+    }
+  } catch (error) {
+    console.warn("View Watchdog Error:", error.message);
+  } finally {
+    WEBVIEW.tracker.watchdog.running = false;
+  }
+};
+
+/**
+ * Schedules rendering checks shortly after the display was turned on.
+ *
+ * @returns {void}
+ */
+const scheduleWakeChecks = () => {
+  WEBVIEW.tracker.watchdog.timers.forEach(clearTimeout);
+  WEBVIEW.tracker.watchdog.timers = [1, 5, 15].map((s) => setTimeout(() => checkView(`wake+${s}s`), s * 1000));
+};
+
+/**
+ * Tracks in-flight network requests of all webviews, to spot requests that never finish.
+ *
+ * @returns {void}
+ */
+const trackNetwork = () => {
+  const pending = new Map();
+  WEBVIEW.network = pending;
+  const strip = (url) => url.split("?")[0].slice(0, 160);
+  const webRequest = session.defaultSession.webRequest;
+  webRequest.onBeforeRequest((details, callback) => {
+    if (!details.url.startsWith("data:")) {
+      pending.set(details.id, {
+        url: strip(details.url),
+        type: details.resourceType,
+        from: details.webContentsId === undefined ? "worker" : `wc${details.webContentsId}`,
+        start: Date.now(),
+        logged: false,
+      });
+    }
+    callback({});
+  });
+  const done = (details) => {
+    const request = pending.get(details.id);
+    if (request?.logged) {
+      const age = Math.round((Date.now() - request.start) / 1000);
+      console.verbose(`Network Done: ${age}s ${request.type} ${request.url} (${details.error || details.statusCode})`);
+    }
+    pending.delete(details.id);
+  };
+  webRequest.onCompleted(done);
+  webRequest.onErrorOccurred(done);
+};
+
+/**
+ * Summarizes in-flight requests per host and the ones pending longer than a minimum age.
+ *
+ * @param {number} [minAge] - Minimum age in milliseconds to list a request.
+ * @returns {Object} The summary.
+ */
+const networkSummary = (minAge = 15000) => {
+  const now = Date.now();
+  const inFlight = {};
+  const longPending = [];
+  for (const request of WEBVIEW.network?.values() || []) {
+    let host = "?";
+    try {
+      host = new URL(request.url).host;
+    } catch {}
+    inFlight[host] = (inFlight[host] || 0) + 1;
+    if (now - request.start > minAge) {
+      longPending.push(`${Math.round((now - request.start) / 1000)}s ${request.type} ${request.url}`);
+    }
+  }
+  return { inFlight, longPending: longPending.slice(0, 15) };
+};
+
+/**
+ * Logs requests that are pending for longer than 30s, once per request.
+ *
+ * @returns {void}
+ */
+const logPendingNetwork = () => {
+  const now = Date.now();
+  const fresh = [...(WEBVIEW.network?.values() || [])].filter((r) => !r.logged && now - r.start > 30000);
+  if (fresh.length) {
+    fresh.forEach((r) => (r.logged = true));
+    console.verbose(
+      `Network Pending: ${fresh.map((r) => `${r.type} ${r.url} (${r.from})`).join(", ")}`,
+      JSON.stringify(networkSummary().inFlight),
+    );
+  }
+};
+
+/**
+ * Checks if a touch the window received reached the page, shortly after it happened.
+ *
+ * @param {WebContentsView} view - The touched view.
+ * @param {number} index - The view index.
+ * @param {Date} sent - When the browser received the touch.
+ * @param {Object} mouse - The mouse event.
+ * @returns {void}
+ */
+const checkInput = (view, index, sent, mouse) => {
+  if (index === 0) {
+    return;
+  }
+  const at = `${Math.round(mouse.x)},${Math.round(mouse.y)}`;
+  console.verbose(`Touch Input: view ${index} at ${at}`);
+  setTimeout(async () => {
+    if (APP.exiting || view.webContents.isDestroyed()) {
+      return;
+    }
+    let timer = null;
+    const hung = new Promise((resolve) => {
+      timer = setTimeout(() => resolve("hung"), 3000);
+    });
+    const seen = await Promise.race([
+      view.webContents.executeJavaScript("window.__tkPointer || 0").catch(() => "error"),
+      hung,
+    ]).finally(() => clearTimeout(timer));
+    if (seen === "hung") {
+      console.warn(
+        `Input Check: view ${index} page not answering after touch at ${at}`,
+        JSON.stringify({ ...stallDiagnostics(view), network: networkSummary() }),
+      );
+    } else if (typeof seen === "number" && seen < sent - 50) {
+      const last = seen ? `${Math.round((sent - seen) / 1000)}s before` : "never";
+      console.warn(
+        `Input Check: touch at ${at} did not reach view ${index} (last pointerdown ${last})`,
+        JSON.stringify({ url: view.webContents.getURL(), network: networkSummary() }),
+      );
+    }
+  }, 1500);
+};
+
+/**
  * Captures a webview screenshot as a base64 image.
  *
  * @param {number} wait - The time to wait before capturing in milliseconds.
@@ -1597,7 +1981,13 @@ const captureView = async (wait) => {
   try {
     await new Promise((r) => setTimeout(r, wait));
     const view = WEBVIEW.views[WEBVIEW.viewActive];
-    const image = await view.webContents.capturePage();
+    const started = Date.now();
+    const pending = setTimeout(() => console.warn("Screenshot Pending: capturePage() not resolved after 15s"), 15000);
+    const image = await view.webContents.capturePage().finally(() => clearTimeout(pending));
+    const elapsed = Date.now() - started;
+    if (elapsed > 3000) {
+      console.warn(`Screenshot Slow: capturePage() took ${elapsed}ms`);
+    }
     if (image.isEmpty()) {
       return;
     }
