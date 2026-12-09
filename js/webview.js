@@ -1397,8 +1397,8 @@ const appEvents = async () => {
   // Handle global events
   EVENTS.on("reloadView", reloadView);
   EVENTS.on("updateView", updateView);
-  EVENTS.on("updateDisplay", () => {
-    const status = hardware.getDisplayStatus();
+  EVENTS.on("updateDisplay", (reported) => {
+    const status = reported || hardware.getDisplayStatus();
     if (status) {
       WEBVIEW.tracker.display[status.toLowerCase()] = new Date();
     }
