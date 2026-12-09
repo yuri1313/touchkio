@@ -1,3 +1,6 @@
+const fs = require("fs");
+const os = require("os");
+const path = require("path");
 const mqtt = require("mqtt");
 const hardware = require("./hardware");
 const { app } = require("electron");
@@ -48,15 +51,24 @@ const init = async () => {
     configuration_url: APP.homepage,
   };
 
+  // Read client certificate files (mutual TLS)
+  const tls = readTlsFiles(url);
+  if (tls === false) {
+    return app.quit();
+  }
+
   // Init options
   const masked = password && "*".repeat(password.length);
   const options = user && password ? { username: user, password: password } : {};
+  Object.assign(options, tls);
   options.will = { topic: `${INTEGRATION.root}/kiosk/state`, payload: "Terminated", qos: 1, retain: true };
   options.rejectUnauthorized = !("ignore_certificate_errors" in ARGS);
   options.reconnectPeriod = 10 * 1000;
 
   // Client connecting
-  const connection = `${user}:${masked}@${url.toString()}`;
+  const connection = tls.cert
+    ? `${user && password ? `${user}:${masked}@` : ""}${url.toString()} (client certificate: ${ARGS.mqtt_cert})`
+    : `${user}:${masked}@${url.toString()}`;
   console.info("MQTT Connecting:", connection);
   INTEGRATION.client = mqtt.connect(url.toString(), options);
   INTEGRATION.client.setMaxListeners(20);
@@ -165,6 +177,41 @@ const init = async () => {
   }, 3600 * 1000);
 
   return true;
+};
+
+/**
+ * Reads the optional TLS files given by '--mqtt-ca', '--mqtt-cert' and '--mqtt-key'.
+ *
+ * @param {URL} url - The parsed MQTT broker url.
+ * @returns {Object|boolean} The ca, cert and key options for mqtt.connect(), or false on error.
+ */
+const readTlsFiles = (url) => {
+  const files = { ca: ARGS.mqtt_ca, cert: ARGS.mqtt_cert, key: ARGS.mqtt_key };
+  if (!Object.values(files).some(Boolean)) {
+    return {};
+  }
+  if (url.protocol !== "mqtts:") {
+    console.warn("MQTT: Ignoring '--mqtt-ca', '--mqtt-cert' and '--mqtt-key', they require a mqtts:// url");
+    return {};
+  }
+  if (!!files.cert !== !!files.key) {
+    console.error("Please provide both '--mqtt-cert' and '--mqtt-key' for client certificate authentication");
+    return false;
+  }
+  const tls = {};
+  for (const [option, file] of Object.entries(files)) {
+    if (!file) {
+      continue;
+    }
+    const filePath = path.resolve(file.replace(/^~(?=$|\/)/, os.homedir()));
+    try {
+      tls[option] = fs.readFileSync(filePath);
+    } catch (error) {
+      console.error(`Failed to read '--mqtt-${option}' file ${filePath}:`, error.message);
+      return false;
+    }
+  }
+  return tls;
 };
 
 /**

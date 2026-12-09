@@ -367,14 +367,35 @@ const promptArgs = async (proc, defaults) => {
       fallback: `mqtt://${defaults.ip}:1883`,
     },
     {
+      key: "mqtt_ca",
+      question: "Enter MQTT CA certificate file",
+      optional: true,
+      skip: (args) => !args.mqtt_url.startsWith("mqtts://"),
+    },
+    {
+      key: "mqtt_cert",
+      question: "Enter MQTT client certificate file",
+      optional: true,
+      skip: (args) => !args.mqtt_url.startsWith("mqtts://"),
+    },
+    {
+      key: "mqtt_key",
+      question: "Enter MQTT client key file",
+      optional: true,
+      skip: (args) => !args.mqtt_url.startsWith("mqtts://") || !args.mqtt_cert,
+    },
+    {
       key: "mqtt_user",
       question: "Enter MQTT user",
       fallback: "user",
+      optional: (args) => !!(args.mqtt_cert && args.mqtt_key),
     },
     {
       key: "mqtt_password",
       question: "Enter MQTT password",
       fallback: "password",
+      optional: (args) => !!(args.mqtt_cert && args.mqtt_key),
+      skip: (args) => !!(args.mqtt_cert && args.mqtt_key && !args.mqtt_user),
     },
     {
       key: "mqtt_discovery",
@@ -392,27 +413,38 @@ const promptArgs = async (proc, defaults) => {
   let args = {};
   let ignore = [];
   try {
-    for (const { key, question, fallback } of prompts) {
+    for (const prompt of prompts) {
+      const { key, question } = prompt;
+      const skip = !ignore.includes(key) && prompt.skip && prompt.skip(args);
+      const optional = typeof prompt.optional === "function" ? prompt.optional(args) : !!prompt.optional;
+      const fallback = optional ? "optional" : prompt.fallback;
       if (key === "mqtt") {
-        const prompt = `${question} (${fallback}): `;
-        const answer = await read.question(prompt);
+        const answer = await read.question(`${question} (${fallback}): `);
         const value = (answer.trim() || fallback.match(/[YN]/)[0]).toLowerCase();
         if (!["y", "yes"].includes(value)) {
-          ignore = ignore.concat(["mqtt_url", "mqtt_user", "mqtt_password", "mqtt_discovery"]);
+          ignore = ignore.concat([
+            "mqtt_url",
+            "mqtt_ca",
+            "mqtt_cert",
+            "mqtt_key",
+            "mqtt_user",
+            "mqtt_password",
+            "mqtt_discovery",
+          ]);
         }
       } else if (key === "check") {
         const json = JSON.stringify(args, null, 2);
-        const prompt = `${question}\n${json}\n(${fallback}): `;
-        const answer = await read.question(prompt);
+        const answer = await read.question(`${question}\n${json}\n(${fallback}): `);
         const value = (answer.trim() || fallback.match(/[YN]/)[0]).toLowerCase();
         if (!["y", "yes"].includes(value)) {
           args = {};
         }
-      } else if (!ignore.includes(key)) {
-        const prompt = `${question} (${fallback}): `;
-        const answer = await read.question(prompt);
-        const value = answer.trim() || fallback;
-        if (key === "web_url") {
+      } else if (!ignore.includes(key) && !skip) {
+        const answer = await read.question(`${question} (${fallback}): `);
+        const value = answer.trim() || (optional ? "" : fallback);
+        if (!value) {
+          continue;
+        } else if (key === "web_url") {
           args[key] = value.split(",").map((v) => v.trim());
         } else {
           args[key] = value;

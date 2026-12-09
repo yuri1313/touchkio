@@ -147,9 +147,14 @@ To broadcast your local sensor data to Home Assistant, you can use the following
 | Name                          | Default         | Description                                                                              |
 | ----------------------------- | --------------- | ---------------------------------------------------------------------------------------- |
 | `--mqtt-url` (Required)       | -               | Url of the MQTT broker instance (MQTT(S)://IP:PORT)                                      |
-| `--mqtt-user` (Required)      | -               | Username which is available in Home Assistant (e.g. create a user named `user`)          |
-| `--mqtt-password` (Required)  | -               | The password of the user (e.g. use `password`, because it's secure and easy to remember) |
+| `--mqtt-user` (Required¹)     | -               | Username which is available in Home Assistant (e.g. create a user named `user`)          |
+| `--mqtt-password` (Required¹) | -               | The password of the user (e.g. use `password`, because it's secure and easy to remember) |
 | `--mqtt-discovery` (Optional) | `homeassistant` | The discovery prefix for MQTT (`homeassistant` works with default setups)                |
+| `--mqtt-ca` (Optional)        | -               | Path to the CA certificate (PEM) used to verify the broker, for `mqtts://` only          |
+| `--mqtt-cert` (Optional)      | -               | Path to the client certificate (PEM) for mutual TLS, for `mqtts://` only                 |
+| `--mqtt-key` (Optional)       | -               | Path to the client private key (PEM) for mutual TLS, for `mqtts://` only                 |
+
+¹ Optional when `--mqtt-cert` and `--mqtt-key` are given. Neither authentication method is mandatory: use username/password, a client certificate, or both together.
 
 When you start the application with the MQTT arguments, the Home Assistant auto-discovery feature will automatically add controls and sensors that can be used for further integration.
 You can find them under **Settings** -> **Devices and Services** -> **Devices** by searching for **TouchKio**.
@@ -158,6 +163,29 @@ For example:
 ```bash
 touchkio --web-url=http://192.168.1.42:8123 --mqtt-url=mqtt://192.168.1.42:1883 --mqtt-user=user --mqtt-password=password
 ```
+
+#### Client certificate authentication (mTLS)
+Instead of a username and password, TouchKio can authenticate with a client certificate.
+When `--mqtt-cert` and `--mqtt-key` are given, `--mqtt-user` and `--mqtt-password` become optional; if they are left out, no credentials are sent.
+Use `--mqtt-ca` when the broker certificate is signed by your own CA.
+These options only take effect with a `mqtts://` url, and `--setup` asks for them when you enter one.
+
+For example:
+```bash
+touchkio --web-url=http://192.168.1.42:8123 --mqtt-url=mqtts://192.168.1.42:8883 \
+  --mqtt-ca=/home/pi/certs/ca.crt --mqtt-cert=/home/pi/certs/touchkio.crt --mqtt-key=/home/pi/certs/touchkio.key
+```
+
+A matching Mosquitto listener could look like this, where the certificate's common name (CN) becomes the MQTT username:
+```
+listener 8883
+cafile /mosquitto/certs/ca.crt
+certfile /mosquitto/certs/server.crt
+keyfile /mosquitto/certs/server.key
+require_certificate true
+use_identity_as_username true
+```
+The key file must be readable by the user running TouchKio. Only the file paths are saved in `~/.config/touchkio/Arguments.json`, not their contents.
 
 ## User Interface
 TouchKio provides a simple webview window designed specifically for Touch Displays. Electron apps are known to be resource intensive due to their architecture and the inclusion of a full web browser environment. If you just run the kiosk application without other heavy loads, everything should run smoothly.
