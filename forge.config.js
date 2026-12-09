@@ -20,7 +20,15 @@ const generateBuildFile = (platform, arch, maker) => {
 
 module.exports = {
   packagerConfig: {
-    ignore: [".github", ".gitignore", "install.sh", "forge.config.js", /^\/scripts(\/|$)/],
+    ignore: [
+      ".github",
+      ".gitignore",
+      "install.sh",
+      "forge.config.js",
+      /^\/scripts(\/|$)/,
+      /^\/\.claude(\/|$)/,
+      /^\/CLAUDE\.md$/,
+    ],
   },
   makers: [
     {
